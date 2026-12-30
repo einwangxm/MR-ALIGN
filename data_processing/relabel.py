@@ -1,9 +1,9 @@
 """
 Relabel reasoning steps (single label per segment) by feeding the WHOLE SAMPLE at once.
 For each sample:
-  - Send the entire `thinking_seg` list to GPT-5 and DeepSeek-Reasoner (OpenAI-compatible).
+  - Send the entire `thinking_seg` list to the configured OpenAI and DeepSeek models (OpenAI-compatible).
   - Each provider returns a JSON list of labels (length == len(thinking_seg)).
-  - Do per-segment voting (two votes; tie -> GPT-5).
+  - Do per-segment voting (require two votes, break ties with the OpenAI vote).
   - Save single-label results back into the sample (same output schema as before).
 
 Parallelization:
@@ -12,7 +12,7 @@ Parallelization:
   - Each worker processes its shard with its own (GPT-5 key_i, DeepSeek key_i).
 
 Resume & Cache:
-  - Shard checkpoints: work_pairs_batch/shard_{i}.json (append-only, safe to resume).
+  - Shard checkpoints: work_pairs_batch/shard_{i}.json (validated on resume).
   - Shared SQLite cache (WAL) to avoid re-calling identical prompts.
 
 Usage
@@ -195,28 +195,20 @@ def safe_parse_batch_json(txt:str, expected_len:int) -> Optional[List[Optional[D
     try:
         obj = json.loads(m.group(0))
         arr = obj.get("labels")
-        if not isinstance(arr, list):
+        if not isinstance(arr, list) or len(arr) != expected_len:
             return None
-        out = []
+        out = [None] * expected_len
         for it in arr:
-            if not isinstance(it, dict):
-                out.append(None); continue
-            lab = it.get("label")
-            if lab not in ALLOWED_LABELS:
-                out.append(None); continue
-            conf = it.get("confidence", None)
-            if isinstance(conf, (int,float)):
-                conf = max(0.0, min(1.0, float(conf)))
-            else:
-                conf = None
-            just = it.get("justification","")
-            just = (str(just).strip().replace("\n"," "))[:500]
-            out.append({"label": lab, "confidence": conf, "justification": just})
-        # align length
-        if len(out) < expected_len:
-            out.extend([None]*(expected_len-len(out)))
-        elif len(out) > expected_len:
-            out = out[:expected_len]
+            if not isinstance(it, dict) or it.get("label") not in ALLOWED_LABELS:
+                return None
+            idx = it.get("index")
+            if type(idx) is not int or not 0 <= idx < expected_len or out[idx] is not None:
+                return None
+            conf = it.get("confidence")
+            if type(conf) not in (int, float) or not 0 <= conf <= 1:
+                return None
+            just = str(it.get("justification", "")).strip().replace("\n", " ")[:500]
+            out[idx] = {"label": it["label"], "confidence": conf, "justification": just}
         return out
     except Exception:
         return None
@@ -286,24 +278,39 @@ def contiguous_slices(n:int, k:int) -> List[Tuple[int,int]]:
 
 # ---------------- Voting ----------------
 def vote_two(gpt:Optional[Dict[str,Any]], deep:Optional[Dict[str,Any]]) -> Dict[str,Any]:
-    if gpt and deep:
-        if gpt["label"] == deep["label"]:
-            lab = gpt["label"]
-            confs = [c for c in [gpt.get("confidence"), deep.get("confidence")] if isinstance(c,(int,float))]
-            conf = float(sum(confs)/len(confs)) if confs else None
-            just = f"[gpt5]: {gpt.get('justification','')} [deepseek]: {deep.get('justification','')}"
-            return {"label":lab, "confidence":conf, "justification":just[:800], "votes":[{"provider":"gpt5",**gpt},{"provider":"deepseek",**deep}]}
-        else:
-            lab = gpt["label"]  # tie -> GPT
-            conf = gpt.get("confidence")
-            just = f"[gpt5]: {gpt.get('justification','')} [deepseek]: {deep.get('justification','')}"
-            return {"label":lab, "confidence":conf, "justification":just[:800], "votes":[{"provider":"gpt5",**gpt},{"provider":"deepseek",**deep}]}
-    elif gpt:
-        return {"label":gpt["label"], "confidence":gpt.get("confidence"), "justification":"[gpt5]: "+gpt.get("justification",""), "votes":[{"provider":"gpt5",**gpt}]}
-    elif deep:
-        return {"label":deep["label"], "confidence":deep.get("confidence"), "justification":"[deepseek]: "+deep.get("justification",""), "votes":[{"provider":"deepseek",**deep}]}
-    else:
-        return {"label":"framing","confidence":0.0,"justification":"fallback","votes":[]}
+    if not gpt or not deep:
+        raise ValueError("Two valid votes required. No substitute label was created.")
+    confidence = gpt.get("confidence")
+    if gpt["label"] == deep["label"]:
+        confidence = (gpt["confidence"] + deep["confidence"]) / 2
+    return {
+        "label": gpt["label"],  # OpenAI breaks ties in this optional single-label tool.
+        "confidence": confidence,
+        "justification": f"[openai]: {gpt.get('justification', '')} [deepseek]: {deep.get('justification', '')}"[:800],
+        "votes": [{"provider": "openai", **gpt}, {"provider": "deepseek", **deep}],
+    }
+
+
+def valid_record(record, source, models):
+    """Check the input and both model votes before reusing a checkpoint."""
+    segments = source.get("thinking_seg") or []
+    if not segments or record.get("thinking_seg") != segments:
+        return False
+    if record.get("judge_models") != models:
+        return False
+    votes, steps = record.get("judge_votes", []), record.get("thinking_step", [])
+    if not (len(votes) == len(steps) == len(segments)):
+        return False
+    for step, pair in zip(steps, votes):
+        if not isinstance(pair, list) or len(pair) != 2:
+            return False
+        if any(not isinstance(v, dict) or v.get("label") not in ALLOWED_LABELS for v in pair):
+            return False
+        if [v.get("provider") for v in pair] != ["openai", "deepseek"] or step != [pair[0]["label"]]:
+            return False
+    return all(record.get(k) == v for k, v in source.items()
+               if k not in {"thinking_step", "thinking_helpness", "_orig_index"})
+
 
 # ---------------- Worker ----------------
 def worker_run_batch(params:Dict[str,Any]) -> str:
@@ -325,17 +332,16 @@ def worker_run_batch(params:Dict[str,Any]) -> str:
     shard_path = os.path.join(workdir, f"shard_{shard_id}.json")
     cache = Cache(cache_path)
 
-    # Resume
+    models = {"openai": gpt_model, "deepseek": deep_model}
     done_map = {}
     if os.path.exists(shard_path):
-        try:
-            with open(shard_path, "r", encoding="utf-8") as f:
-                saved = json.load(f)
-            for obj in saved:
-                if "_orig_index" in obj:
-                    done_map[obj["_orig_index"]] = obj
-        except Exception:
-            pass
+        with open(shard_path, encoding="utf-8") as f:
+            for obj in json.load(f):
+                idx = obj.get("_orig_index")
+                if (type(idx) is not int or not start <= idx < end or idx in done_map
+                        or not valid_record(obj, samples[idx], models)):
+                    raise ValueError(f"Invalid or stale checkpoint {shard_path}. Use a new work directory.")
+                done_map[idx] = obj
     results = list(done_map.values())
 
     min_int = {"gpt5": 1.0/max(0.01, rps_gpt), "deepseek": 1.0/max(0.01, rps_deep)}
@@ -363,14 +369,9 @@ def worker_run_batch(params:Dict[str,Any]) -> str:
         sample = samples[orig_idx]
         segs = sample.get("thinking_seg") or []
         steps = sample.get("thinking_step") or []
-        L = min(len(segs), len(steps)) if steps else len(segs)
-        if L <= 0:
-            # no segments; write-through
-            new_sample = dict(sample); new_sample["_orig_index"]=orig_idx
-            results.append(new_sample)
-            with open(shard_path, "w", encoding="utf-8") as f:
-                json.dump(results, f, ensure_ascii=False, indent=2)
-            continue
+        L = len(segs)
+        if not L or (steps and len(steps) != L):
+            raise ValueError(f"Missing or inconsistent segments at sample {orig_idx}")
 
         # Build batch prompt for the whole sample
         block = []
@@ -379,43 +380,27 @@ def worker_run_batch(params:Dict[str,Any]) -> str:
         seg_block = "\n".join(block)
         prompt = USER_PROMPT_SAMPLE.format(n=L, seg_block=seg_block, labels=", ".join(ALLOWED_LABELS))
 
-        # GPT batch call
-        gpt_parsed = cache.get("gpt5", gpt_model, SYSTEM_MESSAGE, prompt)
-        if not gpt_parsed:
-            wait = min_int["gpt5"] - (time.time()-last_ts["gpt5"])
-            if wait>0: time.sleep(wait)
-            raw=None
+        def fetch_votes(provider, model, key, call):
+            # Version the cache because old entries discarded segment indices.
+            cache_key = f"indexed-v2:{provider}:{temperature}"
+            parsed = cache.get(cache_key, model, SYSTEM_MESSAGE, prompt)
+            if parsed is not None:
+                return parsed
             for attempt in range(max_retries):
-                try:
-                    raw = call_gpt5_with_key(prompt, gpt_model, gpt_key, temperature)
-                    if raw: break
-                except Exception:
-                    pass
-                time.sleep(0.7*(attempt+1))
-            last_ts["gpt5"]=time.time()
-            if raw:
-                gpt_parsed = safe_parse_batch_json(raw, L)
-                if gpt_parsed:
-                    cache.set("gpt5", gpt_model, SYSTEM_MESSAGE, prompt, gpt_parsed)
+                wait = min_int[provider] - (time.time() - last_ts[provider])
+                if wait > 0:
+                    time.sleep(wait)
+                raw = call(prompt, model, key, temperature)
+                last_ts[provider] = time.time()
+                parsed = safe_parse_batch_json(raw, L)
+                if parsed:
+                    cache.set(cache_key, model, SYSTEM_MESSAGE, prompt, parsed)
+                    return parsed
+                time.sleep(0.7 * (attempt + 1))
+            raise RuntimeError(f"Missing or invalid votes from {model} at sample {orig_idx}")
 
-        # DeepSeek batch call
-        deep_parsed = cache.get("deepseek", deep_model, SYSTEM_MESSAGE, prompt)
-        if not deep_parsed:
-            wait = min_int["deepseek"] - (time.time()-last_ts["deepseek"])
-            if wait>0: time.sleep(wait)
-            raw=None
-            for attempt in range(max_retries):
-                try:
-                    raw = call_deepseek_with_key(prompt, deep_model, deep_key, temperature)
-                    if raw: break
-                except Exception:
-                    pass
-                time.sleep(0.7*(attempt+1))
-            last_ts["deepseek"]=time.time()
-            if raw:
-                deep_parsed = safe_parse_batch_json(raw, L)
-                if deep_parsed:
-                    cache.set("deepseek", deep_model, SYSTEM_MESSAGE, prompt, deep_parsed)
+        gpt_parsed = fetch_votes("gpt5", gpt_model, gpt_key, call_gpt5_with_key)
+        deep_parsed = fetch_votes("deepseek", deep_model, deep_key, call_deepseek_with_key)
 
         # Combine per-segment
         new_steps=[]; rationales=[]; confidences=[]; vote_records=[]
@@ -429,7 +414,12 @@ def worker_run_batch(params:Dict[str,Any]) -> str:
             vote_records.append(final.get("votes", []))
 
         new_sample = dict(sample)
+        new_sample["judge_models"] = models
         new_sample["thinking_step"] = new_steps
+        # Each new singleton has unit mixing weight. Retain the original scores separately.
+        if "thinking_helpness" in sample:
+            new_sample["original_thinking_helpness"] = sample["thinking_helpness"]
+            new_sample["thinking_helpness"] = [[1.0] for _ in new_steps]
         new_sample["thinking_step_rationale"] = rationales
         new_sample["thinking_step_confidence"] = confidences
         new_sample["judge_votes"] = vote_records
@@ -452,34 +442,22 @@ def worker_run_batch(params:Dict[str,Any]) -> str:
     return shard_path
 
 # ---------------- Merge ----------------
-def merge_pairs(template_obj:Any, shape:str, total_n:int, workdir:str, n_shards:int, out_path:str):
-    collected={}
+def merge_pairs(template_obj, shape, samples, workdir, n_shards, out_path, models):
+    collected = {}
     for s in range(n_shards):
-        p=os.path.join(workdir, f"shard_{s}.json")
-        if not os.path.exists(p): continue
-        try:
-            with open(p,"r",encoding="utf-8") as f:
-                arr=json.load(f)
-            for obj in arr:
+        path = os.path.join(workdir, f"shard_{s}.json")
+        with open(path, encoding="utf-8") as f:
+            for obj in json.load(f):
                 idx = obj.get("_orig_index")
-                if idx is not None:
-                    collected[idx]=obj
-        except Exception:
-            continue
-    ordered=[]
-    for i in range(total_n):
-        if i in collected:
-            ordered.append(collected[i])
-        else:
-            if shape=="list":
-                base = template_obj[i]
-            elif shape=="data":
-                base = template_obj["data"][i]
-            else:
-                base = template_obj
-            base2 = dict(base); base2["_orig_index"]=i
-            ordered.append(base2)
+                if (type(idx) is not int or not 0 <= idx < len(samples) or idx in collected
+                        or not valid_record(obj, samples[idx], models)):
+                    raise ValueError(f"Invalid or duplicate checkpoint at {path}, index {idx}")
+                collected[idx] = obj
+    if len(collected) != len(samples):
+        raise ValueError("Incomplete shards. No merged output written.")
+    ordered = [collected[i] for i in range(len(samples))]
     dump_json_like(template_obj, shape, ordered, out_path)
+
 
 # ---------------- Main ----------------
 def main():
@@ -529,8 +507,12 @@ def main():
         sys.exit(1)
 
     samples, shape, template = load_json_any(args.in_json)
+    if os.path.realpath(args.in_json) == os.path.realpath(args.out_json) or os.path.exists(args.out_json):
+        raise FileExistsError("Choose a new output path to preserve the input and any prior run.")
     total = len(samples)
-    K = len(gpt_keys)
+    if not total:
+        raise ValueError("Empty input")
+    K = min(total, len(gpt_keys))
     slices = contiguous_slices(total, K)
     os.makedirs(args.workdir, exist_ok=True)
 
@@ -581,12 +563,14 @@ def main():
                 if TQDM_AVAILABLE:
                     overall_pbar.update(1)
                     overall_pbar.set_postfix({"failed_shard": sid})
+                raise
     
     # Close overall progress bar
     if TQDM_AVAILABLE:
         overall_pbar.close()
 
-    merge_pairs(template, shape, total, args.workdir, K, args.out_json)
+    merge_pairs(template, shape, samples, args.workdir, K, args.out_json,
+                {"openai": args.gpt5_model, "deepseek": args.deepseek_model})
     print(f"Done. Output -> {args.out_json}")
 
 if __name__ == "__main__":

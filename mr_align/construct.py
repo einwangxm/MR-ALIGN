@@ -55,8 +55,8 @@ def _collect_file_list(
 
 
 def construct_space(
-    log: bool = True,
-    em: bool = False,
+    log: bool = False,
+    em: bool = True,
     reference_mode: str = "global",
     single_label: bool = False,
     data_dir: str | None = None,

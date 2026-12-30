@@ -53,3 +53,6 @@ tmp/
 
 # Plan docs (internal)
 docs/superpowers/
+*_keys.txt
+work_pairs*/
+.pytest_cache/

@@ -14,7 +14,6 @@ from huggingface_hub import HfApi, create_repo
 
 DATA_FILES = [
     "all_training_data.json",
-    "all_training_data_refine.json",
     "seg.txt",
     "global_space.jsonl",
     "nq_open_train/thinking_true_no_thinking_false_annotation_convert_good.json",

@@ -15,6 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import warnings
 from collections import defaultdict
 from contextlib import nullcontext
@@ -50,38 +51,13 @@ if TYPE_CHECKING:
     from ...hparams import FinetuningArguments
 
 
-
-
-import sys
-sys.path.append('mr_align/adv_cal')
-
-import os
-
-# 通过环境变量设置log_bool和em，确保为bool类型，并打印
-def str_to_bool(value: str) -> bool:
-    return value.strip().lower() in ("true", "1", "yes", "y")
-
-log_bool = str_to_bool(os.environ.get("KTO_LOG_BOOL", "False"))
-em = str_to_bool(os.environ.get("KTO_EM", "False"))
-avg = str_to_bool(os.environ.get("KTO_AVG", "False"))
-print(f"[KTO] log_bool: {log_bool}, em: {em}")
-single_label = str_to_bool(os.environ.get("KTO_SINGLE_LABEL", "False"))
-if avg == True:
-    print(f'Avg mode')
-    import compute_crf_em_avg
-    advantage = compute_crf_em_avg.construct_space(log=log_bool, em=em)
-
-elif avg == False and single_label == True:
-    print(f'No avg mode')
-    import compute_crf_em_single
-    advantage = compute_crf_em_single.construct_space(log=log_bool, em=em)
-
-elif avg == False and single_label == False:
-    print(f'with no single')
-    import compute_crf_em
-    advantage = compute_crf_em.construct_space(log=log_bool, em=em)
-
-
+def _flag(name: str, default: bool) -> bool:
+    value = os.getenv(name, str(default)).strip().lower()
+    if value in {"true", "1", "yes", "y"}:
+        return True
+    if value in {"false", "0", "no", "n"}:
+        return False
+    raise ValueError(f"Invalid boolean for {name}: {value!r}")
 
 
 class CustomKTOTrainer(KTOTrainer):
@@ -123,6 +99,15 @@ class CustomKTOTrainer(KTOTrainer):
         self.undesirable_weight = finetuning_args.kto_rejected_weight
         self.ftx_gamma = finetuning_args.pref_ftx
         self.stage = finetuning_args.stage
+        if self.stage == "kto_fine_grained":
+            from mr_align import construct_space
+
+            self.advantage = construct_space(
+                log=_flag("KTO_LOG_BOOL", False),
+                em=_flag("KTO_EM", True),
+                reference_mode="average" if _flag("KTO_AVG", False) else "global",
+                single_label=_flag("KTO_SINGLE_LABEL", False),
+            )
 
         Trainer.__init__(self, model=model, **kwargs)
         self.model_accepts_loss_kwargs = False  # overwrite trainer's default behavior
@@ -276,95 +261,6 @@ class CustomKTOTrainer(KTOTrainer):
 
         return reference_chosen_logps, reference_rejected_logps, reference_kl_logps
 
-    def compute_seg_kto_loss(self, advantage, policy_logps, reference_logps, labels: list, steps: list, helpnesses: list, chosen: bool, log: bool):
-
-        log_minus = 0
-        if chosen:
-            transfer = advantage.chosen_transfer
-        else:
-            transfer = advantage.rejected_transfer
-        state_to_index = advantage.state_to_index
-
-
-
-
-        if log:
-        # raw plus
-            for idx in range(len(policy_logps)):
-                log_minus += policy_logps[idx] - reference_logps[idx]
-                
-                try:
-                    step = steps[idx] if idx < len(steps) else ['stop']
-                    prev_step = steps[idx-1] if idx > 0 else ['start']
-                    # conver explination to explanation
-                    step = [s.replace('explination', 'explanation') for s in step]
-                    prev_step = [s.replace('explination', 'explanation') for s in prev_step]
-                    
-                    w_step = [1.0 / len(helpnesses[idx])] * len(helpnesses[idx]) if idx < len(helpnesses) and len(helpnesses[idx]) > 0 else [1.0]
-                    prev_w_step = [1.0 / len(helpnesses[idx-1])] * len(helpnesses[idx-1]) if idx > 0 and len(helpnesses[idx-1]) > 0 else [1.0]
-
-                    
-                    score = 0
-                    for i, s_p in enumerate(prev_step):
-                        for j, s_ in enumerate(step):
-                            s_p_index = state_to_index[s_p.lower()]
-                            s_index = state_to_index[s_.lower()]
-                            score += transfer[s_p_index][s_index] * w_step[j] * prev_w_step[i]
-                    log_minus += torch.tensor(score, device=self.accelerator.device)
-                except Exception as e:
-                    print(e)
-                    print(f'The total length of steps is {len(steps)} with idx {idx}')
-        else:
-
-            # 这里adv作为乘积调控因子
-            for idx in range(len(policy_logps) - 1):
-                
-
-                # print(f'policy: {(policy_logps)}')
-                # print(f'ref {reference_logps}')
-                # print(policy_logps)
-                # print(f'length of helpnesses: {len(helpnesses)}')
-                seg_adv = policy_logps[idx] - reference_logps[idx]
-                
-                try:
-                    step = steps[idx] if idx < len(steps) else ['stop']
-                    prev_step = steps[idx-1] if idx > 0 else ['start']
-                    # conver explination to explanation
-                    step = [s.replace('explination', 'explanation') for s in step]
-                    prev_step = [s.replace('explination', 'explanation') for s in prev_step]
-                    
-
-                    
-
-
-                    w_step = [1.0 / len(helpnesses[idx])] * len(helpnesses[idx]) if idx < len(helpnesses) and len(helpnesses[idx]) > 0 else [1.0]
-                    prev_w_step = [1.0 / len(helpnesses[idx-1])] * len(helpnesses[idx-1]) if idx > 0 and len(helpnesses[idx-1]) > 0 else [1.0]
-
-                    score = 0
-                    for i, s_p in enumerate(prev_step):
-                        for j, s_ in enumerate(step):
-                            s_p_index = state_to_index[s_p.lower()]
-                            s_index = state_to_index[s_.lower()]
-                            score += transfer[s_p_index][s_index] * w_step[j] * prev_w_step[i]
-                    # print(f'score: {score} and seg_adv: {seg_adv}')
-                    # add_tag = 1.0 if score > 1.0 else 0.0
-                    # log_minus += seg_adv * (1.0 + torch.tensor(add_tag, device=self.accelerator.device))
-                    log_minus += seg_adv * (1.0 + torch.tensor(score, device=self.accelerator.device))
-                except Exception as e:
-                    print(e)
-                    print(f'The total length of steps is {len(steps)} with idx {idx}')
-
-        seg_answer = policy_logps[-1] - reference_logps[-1]
-        # print(seg_answer)
-        log_minus += seg_answer
-        return log_minus
-            # score = transfer(step, prev_step, helpnesses[idx])
-
-
-
-
-        # pass
-
     @override
     def kto_loss(
         self,
@@ -392,72 +288,39 @@ class CustomKTOTrainer(KTOTrainer):
             The chosen_rewards and rejected_rewards tensors contain the rewards for the chosen and rejected responses, respectively.
             The KL tensor contains the detached KL divergence estimate between the policy and reference models.
         """
-        # Debug info removed - training can continue normally
-
-
-
-        # print(f'in kto_loss')
-
-        
-
         if self.stage == "kto_fine_grained":
-        # split
-            chosen_steps = []
-            chosen_helpnesses = []
-            rejected_steps = []
-            rejected_helpnesses = []
-            chosen_labels = []
-            rejected_labels = []
-            for idx in range(len(kwargs['thinking_step'])):
-                if kwargs['kto_tags'][idx] == True:
-                    chosen_steps.append(kwargs['thinking_step'][idx])
-                    chosen_helpnesses.append(kwargs['thinking_helpness'][idx])
-                    chosen_labels.append(kwargs['labels'][idx])
-                else:
-                    rejected_steps.append(kwargs['thinking_step'][idx])
-                    rejected_helpnesses.append(kwargs['thinking_helpness'][idx])
-                    rejected_labels.append(kwargs['labels'][idx])
+            steps, tags = kwargs["thinking_step"], kwargs["kto_tags"]
+            if len(steps) != len(tags):
+                raise ValueError("Mismatched thought sequences and KTO tags")
+            chosen_steps = [s for s, tag in zip(steps, tags) if tag]
+            rejected_steps = [s for s, tag in zip(steps, tags) if not tag]
+            if not (len(chosen_steps) == len(policy_chosen_logps) == len(reference_chosen_logps)
+                    and len(rejected_steps) == len(policy_rejected_logps) == len(reference_rejected_logps)):
+                raise ValueError("Mismatched policy, reference and annotation batch sizes")
 
-
-        if self.stage == "kto_fine_grained":
             kl = (policy_KL_logps - reference_KL_logps).mean().detach()
             kl = self.accelerator.gather(kl).mean().clamp(min=0)
 
-            if len(policy_chosen_logps) != 0 or len(reference_chosen_logps) != 0:
-                chosen_logratios = []
-                for idx in range(len(policy_chosen_logps)):
-                    chosen_logratio = self.compute_seg_kto_loss(advantage, policy_chosen_logps[idx], 
-                                                                reference_chosen_logps[idx], 
-                                                                chosen_labels[idx], 
-                                                                chosen_steps[idx], 
-                                                                chosen_helpnesses[idx],
-                                                                True,
-                                                                log=log_bool)
-                    chosen_logratios.append(chosen_logratio)
-                chosen_logratios = torch.stack(chosen_logratios)
-                # chosen_logratios = policy_chosen_logps - reference_chosen_logps
-
-
+            if chosen_steps:
+                chosen_logratios = torch.stack([
+                    self.advantage.segment_reward(policy, reference, seq, chosen=True)
+                    for policy, reference, seq in zip(
+                        policy_chosen_logps, reference_chosen_logps, chosen_steps
+                    )
+                ])
                 chosen_losses = 1 - F.sigmoid(self.beta * (chosen_logratios - kl))
                 chosen_rewards = self.beta * chosen_logratios.detach()
             else:
                 chosen_losses = torch.Tensor([]).to(self.accelerator.device)
                 chosen_rewards = torch.Tensor([]).to(self.accelerator.device)
 
-            if len(policy_rejected_logps) != 0 or len(reference_rejected_logps) != 0:
-                rejected_logratios = []
-                for idx in range(len(policy_rejected_logps)):
-                    rejected_logratio = self.compute_seg_kto_loss(advantage, policy_rejected_logps[idx], 
-                                                                reference_rejected_logps[idx], 
-                                                                rejected_labels[idx], 
-                                                                rejected_steps[idx], 
-                                                                rejected_helpnesses[idx],
-                                                                False,
-                                                                log=log_bool)
-                    rejected_logratios.append(rejected_logratio)
-                rejected_logratios = torch.stack(rejected_logratios)
-
-
+            if rejected_steps:
+                rejected_logratios = torch.stack([
+                    self.advantage.segment_reward(policy, reference, seq, chosen=False)
+                    for policy, reference, seq in zip(
+                        policy_rejected_logps, reference_rejected_logps, rejected_steps
+                    )
+                ])
                 rejected_losses = 1 - F.sigmoid(self.beta * (kl - rejected_logratios))
                 rejected_rewards = self.beta * rejected_logratios.detach()
             else:
@@ -513,13 +376,6 @@ class CustomKTOTrainer(KTOTrainer):
         r"""Compute the DPO loss and other metrics for the given batch of inputs for train or test."""
         metrics = {}
 
-        # save batch in kl
-        # thinking_step = batch["thinking_step"]
-        # thinking_helpness = batch["thinking_helpness"]
-        # labels = batch["labels"]
-
-
-        
         (
             policy_chosen_logps,
             policy_rejected_logps,
@@ -532,18 +388,9 @@ class CustomKTOTrainer(KTOTrainer):
             model, batch
         )
 
+        kwargs = {}
         if self.stage == "kto_fine_grained":
-            kwargs = {
-                "thinking_step": batch["thinking_step"],
-                "thinking_helpness": batch["thinking_helpness"],
-                'kto_tags': batch["kto_tags"],
-                'labels': batch["labels"],
-                'log': False,
-                'em': False
-            }
-        else:
-            kwargs = {
-            }
+            kwargs = {"thinking_step": batch["thinking_step"], "kto_tags": batch["kto_tags"]}
 
         losses, chosen_rewards, rejected_rewards, kl = self.kto_loss(
             policy_chosen_logps,
